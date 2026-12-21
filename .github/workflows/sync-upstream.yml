@@ -1,0 +1,94 @@
+name: Validate and sync ALAS upstream
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+  schedule:
+    - cron: '7,37 * * * *'
+
+concurrency:
+  group: alas-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install configuration-generator dependencies
+        run: python -m pip install cached_property inflection rich pyyaml
+      - name: Verify generated configuration and migration
+        env:
+          PYTHONPATH: '.'
+        run: |
+          python -m module.config.config_updater
+          git diff --exit-code
+          python -m unittest discover -s tests -p test_event3_config.py
+          git diff --check
+
+  sync:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge official master locally
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git remote add upstream https://github.com/LmeSzinc/AzurLaneAutoScript.git
+          git fetch upstream master
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git merge --no-edit upstream/master
+          if ! git diff --quiet origin/master HEAD -- .github/workflows; then
+            echo 'Upstream workflow changes need manual review.'
+            exit 1
+          fi
+          echo 'changed=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v5
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          python-version: '3.12'
+      - name: Regenerate and test Event3
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          PYTHONPATH: '.'
+        run: |
+          set -euo pipefail
+          python -m pip install cached_property inflection rich pyyaml
+          python -m module.config.config_updater
+          python -m unittest discover -s tests -p test_event3_config.py
+          git diff --check
+          git add module/config/argument/args.json module/config/argument/menu.json module/config/config_generated.py module/config/i18n config/template.json
+          git diff --exit-code
+          if ! git diff --cached --quiet; then
+            git commit -m 'Regenerate configuration after upstream sync'
+          fi
+      - name: Publish passing version without force push
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.extraheader=AUTHORIZATION: basic $auth" push origin HEAD:master
+
